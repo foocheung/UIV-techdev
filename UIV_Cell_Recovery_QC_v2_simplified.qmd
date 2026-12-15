@@ -1,0 +1,263 @@
+---
+title: "UIV | Cell recovery and multimodal QC"
+subtitle: "Ag-negative and Ag-positive B-cell pools"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    embed-resources: true
+    code-fold: true
+    theme: cosmo
+execute:
+  warning: true
+  message: false
+  error: false
+params:
+  root: "/data/cheungf/UIV/RESCUE_DATA"
+  pools: ["Ag_Neg_pool", "Ag_Pos_pool"]
+  min_umi: 1000
+  min_genes: 500
+  max_mt: 20
+  run_emptydrops: false
+  ed_lower: 100
+  ed_niters: 30000
+  ed_fdr: 0.001
+  cores: 16
+  require_emptydrops: false
+  build_seurat: true
+  run_umap: true
+  run_doublets: true
+  cluster_resolution: 0.5
+  exclude_ig_from_pca: true
+---
+
+## Purpose and interpretation
+
+Assess whether excluded barcodes contain cell-associated RNA and BCR evidence. All rescue thresholds are exploratory. A productive receptor or EmptyDrops call is not proof of a viable singlet. Cell Ranger multi VDJ cell flags depend on GEX calls. Pools are separate captures, not biological replicates. Donor assignment is not performed here.
+
+```{r}
+#| label: setup
+library(Seurat)
+library(Matrix)
+library(data.table)
+library(ggplot2)
+library(DropletUtils)
+library(BiocParallel)
+set.seed(123)
+setDTthreads(params$cores)
+root <- normalizePath(params$root, mustWork=TRUE)
+out <- file.path(root, 'QC_REPORT_RESULTS_v2_simplified')
+dir.create(out, recursive=TRUE, showWarnings=FALSE)
+options(knitr.kable.NA='NA')
+theme_set(theme_bw(base_size=12))
+cols <- c('Called'='#2166AC','Excluded candidate'='#D73027','Other excluded'='#999999')
+truth <- function(x) tolower(as.character(x)) %in% c('true','t','1')
+read_h5 <- function(p) {
+  stopifnot(file.exists(p))
+  x <- Read10X_h5(p, use.names=TRUE, unique.features=TRUE)
+  if (!is.list(x)) x <- list('Gene Expression'=x)
+  stopifnot('Gene Expression' %in% names(x))
+  x
+}
+med <- function(x) if(length(x)) as.numeric(median(x,na.rm=TRUE)) else NA_real_
+markers <- list(B=c('CD19','MS4A1','CD79A','CD79B','CD22','BANK1','CD72','PAX5'), Plasma=c('JCHAIN','MZB1','SDC1','XBP1','PRDM1','TNFRSF17'), T=c('CD3D','CD3E','TRAC'), Myeloid=c('LYZ','LST1','S100A8','S100A9'))
+```
+
+## Input processing
+
+```{r}
+#| label: load-pools
+load_pool <- function(pool) {
+  d <- file.path(root,pool,'outs')
+  s <- file.path(d,'per_sample_outs',pool)
+  od <- file.path(out,pool); dir.create(od,showWarnings=FALSE)
+  x <- read_h5(file.path(d,'raw_feature_bc_matrix.h5'))
+  g <- x[['Gene Expression']]
+  f <- read_h5(file.path(d,'filtered_feature_bc_matrix.h5'))[['Gene Expression']]
+  sf <- read_h5(file.path(s,'sample_filtered_feature_bc_matrix.h5'))[['Gene Expression']]
+  sr <- read_h5(file.path(s,'sample_raw_feature_bc_matrix.h5'))[['Gene Expression']]
+  stopifnot(all(colnames(f) %in% colnames(g)),all(colnames(sf) %in% colnames(g)))
+  q <- data.table(barcode=colnames(g), nUMI=Matrix::colSums(g), nGene=Matrix::colSums(g>0))
+  q[, pool:=pool]; q[, called:=barcode %in% colnames(f)]
+  q[, sample_called:=barcode %in% colnames(sf)]
+  q[, sample_raw:=barcode %in% colnames(sr)]
+  pct <- function(pattern) {
+    ix <- grep(pattern,rownames(g),ignore.case=TRUE)
+    if (!length(ix)) return(rep(NA_real_,ncol(g)))
+    100*Matrix::colSums(g[ix,,drop=FALSE])/pmax(q$nUMI,1)
+  }
+  q[, percent_mt:=pct('^MT-')]
+  q[, percent_ribo:=pct('^RP[SL]([0-9]|P[0-9])')]
+  q[, percent_ig:=pct('^IG[HKL][VDJC]|^IGH[AMDEG]')]
+  q[, genes_per_umi:=nGene/pmax(nUMI,1)]
+  for (nm in names(markers)) {
+    ix <- intersect(markers[[nm]],rownames(g))
+    q[[paste0(nm,'_detected')]] <- if(length(ix)) Matrix::colSums(g[ix,,drop=FALSE]>0) else NA_real_
+    q[[paste0(nm,'_pct')]] <- if(length(ix)) 100*Matrix::colSums(g[ix,,drop=FALSE])/pmax(q$nUMI,1) else NA_real_
+  }
+  a <- x[['Antibody Capture']]
+  q[, antibody_umi:=NA_real_]
+  if (!is.null(a)) q[, antibody_umi:=as.numeric(Matrix::colSums(a))[match(barcode,colnames(a))]]
+  ap <- file.path(s,'aggregate_barcodes.csv')
+  ag <- if(file.exists(ap)) fread(ap) else NULL
+  q[, aggregate:=if(is.null(ag)) NA else barcode %in% ag$barcode]
+  v <- fread(file.path(d,'vdj_b','all_contig_annotations.csv'))
+  stopifnot(all(c('barcode','contig_id','productive','full_length','chain','high_confidence','is_cell') %in% names(v)))
+  v[, `:=`(prod_flag=truth(productive)&truth(full_length), hc_flag=truth(high_confidence), cell_flag=truth(is_cell))]
+  b <- v[, .(productive_BCR=any(prod_flag), VDJ_cell=any(cell_flag), any_HC=any(prod_flag&hc_flag),
+    heavy=uniqueN(contig_id[prod_flag & chain %in% 'IGH']), light=uniqueN(contig_id[prod_flag & chain %in% c('IGK','IGL')]),
+    HC_heavy=uniqueN(contig_id[prod_flag & hc_flag & chain %in% 'IGH']), HC_light=uniqueN(contig_id[prod_flag & hc_flag & chain %in% c('IGK','IGL')])),by=barcode]
+  q <- merge(q,b,by='barcode',all.x=TRUE,sort=FALSE)
+  for(nm in c('productive_BCR','VDJ_cell','any_HC')) set(q,which(is.na(q[[nm]])),nm,FALSE)
+  for(nm in c('heavy','light','HC_heavy','HC_light')) set(q,which(is.na(q[[nm]])),nm,0L)
+  q[, `:=`(paired_BCR=heavy>=1 & light>=1, HC_paired=HC_heavy>=1 & HC_light>=1, HC_single_pair=HC_heavy==1 & HC_light==1)]
+  q[, candidate:=pool == "Ag_Neg_pool" & !called & nUMI>=params$min_umi & nGene>=params$min_genes & !is.na(percent_mt) & percent_mt<=params$max_mt & HC_paired & !is.na(aggregate) & !aggregate]
+
+  br <- barcodeRanks(g)
+  knee <- S4Vectors::metadata(br)$knee; inflection <- S4Vectors::metadata(br)$inflection
+  q[, ED_FDR:=NA_real_]; q[, ED_called:=NA]; q[, ED_auto:=NA]
+  if (params$run_emptydrops) {
+    bp <- if(.Platform$OS.type=='windows') SnowParam(params$cores) else MulticoreParam(params$cores)
+    ed <- emptyDrops(g,lower=params$ed_lower,retain=knee,niters=params$ed_niters,BPPARAM=bp)
+    saveRDS(ed,file.path(od,'emptyDrops.rds'))
+    j <- match(q$barcode,colnames(g))
+    q[, ED_FDR:=ed$FDR[j]]
+    q[, ED_called:=!is.na(ED_FDR)&ED_FDR<=params$ed_fdr]
+    # Default automatic retention uses barcodeRanks knee; use recorded retain if available.
+    retain <- S4Vectors::metadata(ed)$retain
+    if(is.null(retain)) retain <- knee
+    q[, ED_auto:=nUMI>=retain]
+  }
+  q[, candidate_pre_ED:=candidate]
+  if(params$require_emptydrops) {
+    if(!params$run_emptydrops) stop('require_emptydrops needs run_emptydrops')
+    q[, candidate:=candidate & ED_called]
+  }
+  q[, group:=factor(fifelse(called,'Called',fifelse(candidate,'Excluded candidate','Other excluded')),levels=names(cols))]
+  fwrite(q[nUMI>0],file.path(od,'barcode_QC.csv.gz'))
+  fwrite(q[candidate==TRUE],file.path(od,'rescue_candidates.csv'))
+  if(!is.null(ag)) fwrite(ag,file.path(od,'aggregates.csv'))
+  list(q=q,g=g,a=a,v=v,knee=knee,inflection=inflection,ag=ag,od=od)
+}
+res <- setNames(lapply(params$pools,load_pool),params$pools)
+qc <- rbindlist(lapply(res,`[[`,'q'))
+```
+
+## Executive summary: biological evidence for cell recovery
+
+The primary question is whether barcodes excluded by Cell Ranger resemble genuine B cells. We compare **all originally called barcodes** with **all excluded barcodes meeting the minimum RNA UMI threshold**, without selecting on BCR pairing, mitochondrial percentage or gene count. This avoids circular comparisons. These broad candidates are distinct from the stricter rescue set used later in the report.
+
+```{r}
+#| label: biological-evidence-summary
+#| fig-width: 11
+#| fig-height: 5
+evidence <- copy(qc[called | nUMI >= params$min_umi])
+evidence[, origin := factor(ifelse(called,'Original','Excluded'), levels=c('Original','Excluded'))]
+evidence_summary <- evidence[, .(Barcodes=.N, Median_UMI=med(nUMI), Median_genes=med(nGene), Median_MT=med(percent_mt), Median_ribo=med(percent_ribo), Productive_BCR_pct=100*mean(productive_BCR), Paired_BCR_pct=100*mean(paired_BCR), HC_paired_pct=100*mean(HC_paired), Paired_BCR_count=sum(paired_BCR), HC_paired_count=sum(HC_paired)), by=.(pool,origin)]
+knitr::kable(evidence_summary,digits=2)
+fwrite(evidence_summary,file.path(out,'biological_evidence_summary.csv'))
+ecols <- c('Original'='#2166AC','Excluded'='#D97732')
+b <- melt(evidence_summary,id.vars=c('pool','origin'),measure.vars=c('Productive_BCR_pct','Paired_BCR_pct','HC_paired_pct'),variable.name='metric',value.name='pct')
+b[,metric:=factor(metric,levels=c('Productive_BCR_pct','Paired_BCR_pct','HC_paired_pct'),labels=c('Productive BCR','Paired BCR','Both chains high confidence'))]
+p <- ggplot(b,aes(metric,pct,fill=origin))+geom_col(position=position_dodge(.8),width=.7)+geom_text(aes(label=sprintf('%.1f%%',pct)),position=position_dodge(.8),vjust=-.4,size=3)+facet_wrap(~pool)+scale_fill_manual(values=ecols)+scale_y_continuous(limits=c(0,110),breaks=seq(0,100,25))+labs(x=NULL,y='Percent of barcodes',fill=NULL,title='BCR evidence in original and excluded barcodes')+theme(legend.position='bottom',axis.text.x=element_text(angle=15,hjust=1))
+print(p); ggsave(file.path(out,'evidence_BCR_comparison.png'),p,width=11,height=5,dpi=200)
+```
+
+### RNA quality without BCR-based preselection
+
+```{r}
+#| label: biological-evidence-rna
+#| fig-width: 10
+#| fig-height: 9
+el <- melt(evidence,id.vars=c('pool','origin'),measure.vars=c('nUMI','nGene','percent_mt','percent_ribo'),variable.name='metric',value.name='value')
+el[,metric:=factor(metric,levels=c('nUMI','nGene','percent_mt','percent_ribo'),labels=c('RNA UMIs','Detected genes','Mitochondrial %','Ribosomal %'))]
+p <- ggplot(el[is.finite(value)],aes(origin,value,fill=origin))+geom_violin(scale='width',trim=TRUE)+geom_boxplot(width=.13,outlier.shape=NA,fill='white')+facet_grid(metric~pool,scales='free_y')+scale_fill_manual(values=ecols)+labs(x=NULL,y=NULL,title='RNA quality: original versus excluded barcodes')+theme(legend.position='none')
+print(p); ggsave(file.path(out,'evidence_RNA_violins.png'),p,width=10,height=9,dpi=200)
+p <- ggplot(evidence[nUMI>0 & nGene>0],aes(nUMI,nGene,color=origin))+geom_point(alpha=.2,size=.5)+scale_x_log10()+scale_y_log10()+facet_grid(origin~pool)+scale_color_manual(values=ecols)+labs(x='RNA UMIs (log scale)',y='Detected genes (log scale)',color=NULL)+theme(legend.position='none')
+print(p); ggsave(file.path(out,'evidence_UMI_gene_scatter.png'),p,width=10,height=7,dpi=200)
+```
+
+### BCR overlap and potential recovery
+
+```{r}
+#| label: biological-evidence-overlap
+#| fig-width: 10
+#| fig-height: 5
+overlap <- evidence[, .(Barcodes=.N),by=.(pool,origin,paired_BCR)]
+overlap[, pairing:=ifelse(paired_BCR,'Productive heavy + light','No productive pair')]
+knitr::kable(overlap[,.(pool,origin,pairing,Barcodes)])
+fwrite(overlap,file.path(out,'evidence_BCR_overlap.csv'))
+p <- ggplot(overlap,aes(origin,Barcodes,fill=pairing))+geom_col()+geom_text(aes(label=Barcodes),position=position_stack(vjust=.5),size=3)+facet_wrap(~pool,scales='free_y')+scale_fill_manual(values=c('Productive heavy + light'='#287D8E','No productive pair'='#BDBDBD'))+labs(x=NULL,y='Number of barcodes',fill=NULL,title='Overlap between Cell Ranger calls and productive BCR pairing')+theme(legend.position='bottom')
+print(p); ggsave(file.path(out,'evidence_BCR_overlap.png'),p,width=10,height=5,dpi=200)
+recovery <- qc[,.(Original=sum(called),Excluded_UMI=sum(!called & nUMI>=params$min_umi),Excluded_paired=sum(!called & nUMI>=params$min_umi & paired_BCR),Excluded_HC_paired=sum(!called & nUMI>=params$min_umi & HC_paired),Selected_candidates=sum(candidate)),by=pool]
+recovery[, Potential_paired_total:=Original+Excluded_paired]
+recovery[, Selected_total:=Original+Selected_candidates]
+knitr::kable(recovery)
+fwrite(recovery,file.path(out,'evidence_recovery_summary.csv'))
+r <- melt(recovery,id.vars='pool',measure.vars=c('Original','Excluded_paired'),variable.name='origin',value.name='Barcodes')
+p <- ggplot(r,aes(pool,Barcodes,fill=origin))+geom_col()+geom_text(aes(label=Barcodes),position=position_stack(vjust=.5),size=4)+scale_fill_manual(values=c('Original'='#2166AC','Excluded_paired'='#D97732'),labels=c('Original cells','Additional paired-BCR candidates'))+labs(x=NULL,y='Barcodes',fill=NULL,title='Potential expansion before final validation')+theme(legend.position='bottom')
+print(p); ggsave(file.path(out,'evidence_potential_recovery.png'),p,width=10,height=5,dpi=200)
+```
+
+**Interpretation:** Productive BCR pairing, substantial RNA content, transcriptional complexity and low mitochondrial RNA together support potential undercalling. BCR pairing is derived from all contig annotations, not official filtered VDJ calls. The potential expansion is not a validated cell count: ambient RNA, multiplets, contig confidence and independent cell calling still require assessment. The excluded group is RNA-threshold selected, so its RNA distributions are not unbiased estimates of all excluded droplets. Knee and inflection plots below provide supporting context, not the primary evidence.
+
+## Summary of original and excluded barcodes
+
+```{r}
+summary_qc <- qc[nUMI>=params$min_umi | called, .(Barcodes=.N, Median_UMI=med(nUMI),Median_genes=med(nGene),Median_MT=med(percent_mt),Median_ribo=med(percent_ribo),Median_IG=med(percent_ig),Productive=sum(productive_BCR),Paired=sum(paired_BCR),HC_paired=sum(HC_paired),HC_single_pair=sum(HC_single_pair)),by=.(pool,group)]
+knitr::kable(summary_qc,digits=2)
+fwrite(summary_qc,file.path(out,'summary_QC.csv'))
+```
+
+## Barcode rank and BCR evidence
+
+```{r}
+#| fig-width: 11
+#| fig-height: 6
+for(nm in names(res)) {
+  z <- res[[nm]]; d <- copy(z$q[nUMI>0]); setorder(d,-nUMI); d[,rank:=seq_len(.N)]
+  d[, status:=factor(fifelse(called,'Called',fifelse(paired_BCR,'Excluded paired BCR','Other excluded')),levels=c('Other excluded','Called','Excluded paired BCR'))]
+  setorder(d,status)
+  p <- ggplot(d,aes(rank,nUMI,color=status))+geom_point(size=.45,alpha=.65)+scale_x_log10(labels=scales::label_comma())+scale_y_log10(labels=scales::label_comma())+geom_hline(yintercept=c(z$knee,z$inflection),linetype=c('dashed','dotted'))+scale_color_manual(values=c('Called'='#2166AC','Excluded paired BCR'='#D73027','Other excluded'='grey75'))+labs(title=nm,subtitle=sprintf('Knee: %s | Inflection: %s',sum(d$nUMI>=z$knee),sum(d$nUMI>=z$inflection)),x='Barcode rank',y='GEX UMIs',color=NULL)+theme(legend.position='bottom')
+  print(p); ggsave(file.path(z$od,'barcode_rank.png'),p,width=11,height=6,dpi=180)
+}
+rank_tab <- rbindlist(lapply(names(res),function(nm){z<-res[[nm]];rbindlist(lapply(c(Knee=z$knee,Inflection=z$inflection),function(t) z$q[nUMI>=t,.(Threshold=t,Barcodes=.N,Paired=sum(paired_BCR),HC_paired=sum(HC_paired)),by=called]),idcol='Threshold_type')[,pool:=nm]}))
+knitr::kable(rank_tab,digits=1)
+```
+
+## Ag-negative cell recovery and export
+
+Additional candidates require at least 1,000 RNA UMIs, 500 genes, at most 20% mitochondrial RNA, and at least one productive full-length high-confidence IGH and one productive full-length high-confidence IGK or IGL contig. Known aggregates are excluded; a missing aggregate file blocks rescue for that pool. Ag-positive cells are not expanded. Original cells are retained for uniform downstream QC. EmptyDrops is optional, not required by default. Multiple chains are flagged in metadata, not automatically removed. These are candidate cells, not validated singlets.
+
+```{r}
+#| label: export-expanded
+final_summary <- rbindlist(lapply(names(res), function(nm) {
+  z <- res[[nm]]
+  original <- z$q[called == TRUE, barcode]
+  rescued <- z$q[candidate == TRUE, barcode]
+  selected <- union(original, rescued)
+  stopifnot(length(selected)>0, all(selected %in% colnames(z$g)))
+  md <- as.data.frame(z$q[match(selected, barcode)])
+  rownames(md) <- selected
+  md$cell_origin <- ifelse(md$called, 'Original', 'Rescue candidate')
+  md$percent.mt <- md$percent_mt
+  md$percent.ribo <- md$percent_ribo
+  md$percent.ig <- md$percent_ig
+  obj <- CreateSeuratObject(counts=z$g[,selected,drop=FALSE], meta.data=md,
+                            project=nm,min.cells=0,min.features=0)
+  stopifnot(identical(colnames(obj),selected))
+  if(!is.null(z$a)) {
+    stopifnot(all(selected %in% colnames(z$a)))
+    obj[['ADT']] <- CreateAssayObject(counts=z$a[,selected,drop=FALSE])
+  }
+  fwrite(z$v[barcode %in% selected],file.path(z$od,'expanded_BCR_contigs.csv'))
+  fwrite(data.table(barcode=selected,cell_origin=obj$cell_origin),file.path(z$od,'expanded_barcodes.csv'))
+  fwrite(as.data.table(obj@meta.data,keep.rownames='cell_id'),file.path(z$od,'expanded_metadata.csv'))
+  saveRDS(obj,file.path(z$od,'expanded_preQC.rds'))
+  data.table(pool=nm,Original=length(original),Additional=length(rescued),Total=length(selected))
+}))
+knitr::kable(final_summary)
+fwrite(final_summary,file.path(out,'final_recovery_summary.csv'))
+```
+
+Doublet assessment, donor demultiplexing and uniform downstream QC remain necessary. The exported BCR annotations preserve original Cell Ranger flags; they are not newly generated official VDJ calls.
